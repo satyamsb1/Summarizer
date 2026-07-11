@@ -1,0 +1,523 @@
+================================================================
+MEETING NOTES SUMMARIZER — FULL ARCHITECTURE DOCUMENT
+================================================================
+Project: MeetNotes AI
+Author: Satyam Borade
+Date: April 2026
+================================================================
+
+
+----------------------------------------------------------------
+1. PROJECT OVERVIEW
+----------------------------------------------------------------
+
+A full-stack SaaS web application that accepts raw meeting
+notes or transcripts (pasted text or uploaded file) and returns
+a structured AI-generated summary including:
+
+  - Meeting Summary (3-5 sentences)
+  - Action Items (with owner and deadline if mentioned)
+  - Key Decisions Made
+  - Open Questions / Unresolved Items
+
+Users can log in, view history of past summaries, and export
+results. The app is deployed and publicly accessible.
+
+
+----------------------------------------------------------------
+2. TECH STACK
+----------------------------------------------------------------
+
+FRONTEND
+  - React 18 (Vite)
+  - TypeScript
+  - Tailwind CSS
+  - React Router DOM v6
+  - Axios (HTTP client)
+  - React Query (server state management)
+
+BACKEND
+  - Node.js (v18+)
+  - Express.js
+  - Claude API (claude-sonnet-4-6 via @anthropic-ai/sdk)
+  - Supabase JS Client (auth + db)
+  - Multer (file upload handling)
+  - pdf-parse (PDF text extraction)
+  - dotenv, cors, helmet, express-rate-limit
+
+DATABASE + AUTH
+  - Supabase (hosted PostgreSQL)
+  - Supabase Auth (Google OAuth 2.0)
+  - Row Level Security (RLS) on all tables
+
+DEPLOYMENT
+  - Frontend: Vercel
+  - Backend: Railway
+  - Environment variables: managed via platform dashboards
+
+
+----------------------------------------------------------------
+3. REPOSITORY STRUCTURE
+----------------------------------------------------------------
+
+meetnotes-ai/
+├── client/                         # React frontend (Vite)
+│   ├── public/
+│   │   └── favicon.ico
+│   ├── src/
+│   │   ├── assets/                 # Static images, icons
+│   │   ├── components/             # Reusable UI components
+│   │   │   ├── Layout.tsx          # App shell (nav + footer)
+│   │   │   ├── Navbar.tsx
+│   │   │   ├── InputPanel.tsx      # Text paste + file upload
+│   │   │   ├── OutputPanel.tsx     # Structured summary display
+│   │   │   ├── SummaryCard.tsx     # Single history item
+│   │   │   ├── ActionItemRow.tsx   # Single action item
+│   │   │   ├── LoadingSpinner.tsx
+│   │   │   └── ErrorBanner.tsx
+│   │   ├── pages/
+│   │   │   ├── Home.tsx            # Landing page (unauthenticated)
+│   │   │   ├── App.tsx             # Main summarizer page
+│   │   │   ├── History.tsx         # Past summaries list
+│   │   │   ├── SummaryDetail.tsx   # Single summary full view
+│   │   │   └── Login.tsx           # Auth page
+│   │   ├── hooks/
+│   │   │   ├── useSummarize.ts     # React Query mutation for /summarize
+│   │   │   ├── useHistory.ts       # React Query query for /summaries
+│   │   │   └── useAuth.ts          # Supabase auth state
+│   │   ├── lib/
+│   │   │   ├── supabaseClient.ts   # Supabase browser client init
+│   │   │   └── apiClient.ts        # Axios instance with auth headers
+│   │   ├── types/
+│   │   │   └── index.ts            # Shared TypeScript interfaces
+│   │   ├── utils/
+│   │   │   └── exportText.ts       # Copy to clipboard / download .txt
+│   │   ├── main.tsx                # React entry point
+│   │   └── router.tsx              # React Router route definitions
+│   ├── index.html
+│   ├── vite.config.ts
+│   ├── tsconfig.json
+│   └── tailwind.config.ts
+│
+├── server/                         # Node.js + Express backend
+│   ├── src/
+│   │   ├── routes/
+│   │   │   ├── summarize.ts        # POST /api/summarize
+│   │   │   ├── summaries.ts        # GET/DELETE /api/summaries
+│   │   │   └── health.ts           # GET /api/health
+│   │   ├── middleware/
+│   │   │   ├── authMiddleware.ts   # Verify Supabase JWT
+│   │   │   ├── rateLimiter.ts      # express-rate-limit config
+│   │   │   └── errorHandler.ts     # Global error handler
+│   │   ├── services/
+│   │   │   ├── claudeService.ts    # Claude API call + prompt logic
+│   │   │   └── fileParser.ts       # Extract text from .txt / .pdf
+│   │   ├── lib/
+│   │   │   └── supabaseAdmin.ts    # Supabase admin client (service key)
+│   │   ├── types/
+│   │   │   └── index.ts            # Server-side TypeScript interfaces
+│   │   └── index.ts                # Express app entry point
+│   ├── package.json
+│   ├── tsconfig.json
+│   └── .env.example
+│
+├── .gitignore
+├── README.md
+└── package.json                    # Root (optional monorepo scripts)
+
+
+----------------------------------------------------------------
+4. DATABASE SCHEMA (Supabase PostgreSQL)
+----------------------------------------------------------------
+
+TABLE: profiles
+  id          UUID        PRIMARY KEY (references auth.users.id)
+  email       TEXT        NOT NULL
+  full_name   TEXT
+  avatar_url  TEXT
+  created_at  TIMESTAMPTZ DEFAULT now()
+
+TABLE: summaries
+  id            UUID        PRIMARY KEY DEFAULT gen_random_uuid()
+  user_id       UUID        NOT NULL REFERENCES profiles(id)
+  title         TEXT        NOT NULL          -- first 60 chars of input
+  raw_input     TEXT        NOT NULL          -- original pasted/uploaded text
+  summary       TEXT        NOT NULL          -- AI paragraph summary
+  action_items  JSONB       NOT NULL DEFAULT '[]'
+  decisions     JSONB       NOT NULL DEFAULT '[]'
+  open_questions JSONB      NOT NULL DEFAULT '[]'
+  word_count    INTEGER
+  created_at    TIMESTAMPTZ DEFAULT now()
+
+JSONB SHAPE — action_items:
+  [
+    {
+      "item": "Send project update to stakeholders",
+      "owner": "Alice",
+      "deadline": "Friday"
+    }
+  ]
+
+JSONB SHAPE — decisions / open_questions:
+  [
+    { "text": "Decided to delay launch by two weeks" }
+  ]
+
+ROW LEVEL SECURITY:
+  - summaries: user can only SELECT/INSERT/DELETE their own rows
+    POLICY: auth.uid() = user_id
+
+
+----------------------------------------------------------------
+5. API DESIGN
+----------------------------------------------------------------
+
+BASE URL (production): https://meetnotes-api.up.railway.app/api
+
+--- HEALTH ---
+
+GET /api/health
+  Response: { "status": "ok", "timestamp": "..." }
+
+--- SUMMARIZE ---
+
+POST /api/summarize
+  Auth: Bearer <supabase_jwt>  (required)
+  Content-Type: multipart/form-data
+
+  Body (one of):
+    text      string    Raw meeting notes pasted as text
+    file      File      .txt or .pdf file upload
+
+  Response 200:
+    {
+      "id": "uuid",
+      "title": "string",
+      "summary": "string",
+      "action_items": [
+        { "item": "string", "owner": "string|null", "deadline": "string|null" }
+      ],
+      "decisions": [{ "text": "string" }],
+      "open_questions": [{ "text": "string" }],
+      "word_count": 412,
+      "created_at": "2026-04-24T10:00:00Z"
+    }
+
+  Response 400: { "error": "No input provided" }
+  Response 401: { "error": "Unauthorized" }
+  Response 429: { "error": "Rate limit exceeded" }
+  Response 500: { "error": "Internal server error" }
+
+--- SUMMARIES (History) ---
+
+GET /api/summaries
+  Auth: Bearer <supabase_jwt>  (required)
+  Query params:
+    limit   integer   default 20
+    offset  integer   default 0
+
+  Response 200:
+    {
+      "data": [ ...summary objects... ],
+      "total": 47
+    }
+
+GET /api/summaries/:id
+  Auth: Bearer <supabase_jwt>  (required)
+  Response 200: single summary object
+  Response 404: { "error": "Not found" }
+
+DELETE /api/summaries/:id
+  Auth: Bearer <supabase_jwt>  (required)
+  Response 204: (no body)
+
+
+----------------------------------------------------------------
+6. CLAUDE API PROMPT DESIGN
+----------------------------------------------------------------
+
+Model: claude-sonnet-4-6
+
+System Prompt:
+  You are a professional meeting assistant. Your job is to
+  analyze raw meeting notes or transcripts and extract
+  structured information. Always respond in valid JSON only.
+  Do not include any text outside the JSON object.
+
+User Prompt Template:
+  Analyze the following meeting notes and return a JSON object
+  with exactly these four keys:
+
+  - "summary": A 3-5 sentence paragraph summarizing the meeting.
+  - "action_items": Array of objects with keys "item", "owner"
+    (null if not mentioned), "deadline" (null if not mentioned).
+  - "decisions": Array of objects with key "text" for each
+    decision made during the meeting.
+  - "open_questions": Array of objects with key "text" for
+    each unresolved question or item.
+
+  Meeting notes:
+  ---
+  {{RAW_INPUT}}
+  ---
+
+  Respond with JSON only.
+
+Claude API Call Config:
+  max_tokens: 1500
+  temperature: (default)
+
+Response parsing:
+  - Parse JSON from response content[0].text
+  - Wrap in try/catch — if parsing fails, return 500 with
+    message "AI response could not be parsed"
+
+
+----------------------------------------------------------------
+7. AUTHENTICATION FLOW
+----------------------------------------------------------------
+
+1. User clicks "Sign in with Google" on Login page
+2. Frontend calls supabase.auth.signInWithOAuth({ provider: 'google' })
+3. Supabase redirects to Google OAuth consent screen
+4. Google redirects back to app callback URL
+5. Supabase sets session (access_token + refresh_token) in localStorage
+6. Frontend reads session via supabase.auth.getSession()
+7. All API calls include: Authorization: Bearer <access_token>
+8. Backend authMiddleware.ts verifies JWT via supabase.auth.getUser(token)
+9. Extracts user_id from verified token for DB queries
+
+Protected routes (frontend):
+  /app, /history, /summary/:id  →  redirect to /login if no session
+
+Protected routes (backend):
+  POST /api/summarize
+  GET/DELETE /api/summaries*
+
+
+----------------------------------------------------------------
+8. FRONTEND PAGE FLOWS
+----------------------------------------------------------------
+
+LANDING PAGE (/)
+  - Hero section: "Turn messy meeting notes into clear summaries"
+  - Feature highlights (3 icons): Summarize / Action Items / History
+  - CTA button: "Get Started Free" → /login
+  - No auth required
+
+LOGIN PAGE (/login)
+  - "Sign in with Google" button only
+  - On success → redirect to /app
+
+MAIN APP PAGE (/app)
+  - Left panel: InputPanel
+      - Tab 1: Paste text (textarea, 5000 char limit shown)
+      - Tab 2: Upload file (.txt or .pdf, 5MB limit)
+      - "Summarize" button → triggers POST /api/summarize
+      - Loading spinner while processing
+  - Right panel: OutputPanel (hidden until result exists)
+      - Summary paragraph
+      - Action Items table (item / owner / deadline)
+      - Decisions list
+      - Open Questions list
+      - Export buttons: "Copy" / "Download .txt"
+
+HISTORY PAGE (/history)
+  - Grid of SummaryCards (title, date, word count)
+  - Pagination (20 per page)
+  - Click card → /summary/:id
+
+SUMMARY DETAIL PAGE (/summary/:id)
+  - Full structured output view
+  - Delete button (with confirmation modal)
+  - "Summarize Another" button → /app
+
+
+----------------------------------------------------------------
+9. COMPONENT TREE
+----------------------------------------------------------------
+
+<Router>
+  <Layout>                          # Navbar + page wrapper
+    <Route path="/"      → <Home>
+    <Route path="/login" → <Login>
+    <ProtectedRoute path="/app"          → <App>
+    <ProtectedRoute path="/history"      → <History>
+    <ProtectedRoute path="/summary/:id"  → <SummaryDetail>
+  </Layout>
+</Router>
+
+
+----------------------------------------------------------------
+10. ENVIRONMENT VARIABLES
+----------------------------------------------------------------
+
+FRONTEND (.env in client/):
+  VITE_SUPABASE_URL=https://xxxx.supabase.co
+  VITE_SUPABASE_ANON_KEY=your_anon_key
+  VITE_API_BASE_URL=https://meetnotes-api.up.railway.app
+
+BACKEND (.env in server/):
+  ANTHROPIC_API_KEY=sk-ant-...
+  SUPABASE_URL=https://xxxx.supabase.co
+  SUPABASE_SERVICE_ROLE_KEY=your_service_role_key
+  PORT=3001
+  ALLOWED_ORIGIN=https://meetnotes-ai.vercel.app
+
+
+----------------------------------------------------------------
+11. ERROR HANDLING STRATEGY
+----------------------------------------------------------------
+
+FRONTEND:
+  - React Query handles loading/error states per request
+  - ErrorBanner component shows user-friendly messages
+  - File validation before upload: type check + size check
+  - Auth session expiry → auto redirect to /login
+
+BACKEND:
+  - Global errorHandler.ts middleware catches all unhandled errors
+  - Claude API failures → 500 with "AI processing failed"
+  - JSON parse failure → 500 with "AI response malformed"
+  - File too large → 400 with "File exceeds 5MB limit"
+  - Unsupported file type → 400 with "Only .txt and .pdf supported"
+  - Rate limit (express-rate-limit): 10 summarize requests/hour/IP
+
+
+----------------------------------------------------------------
+12. DEPLOYMENT
+----------------------------------------------------------------
+
+FRONTEND — Vercel:
+  - Connect GitHub repo → auto-deploy on push to main
+  - Root directory: client/
+  - Build command: npm run build
+  - Output directory: dist/
+  - Add env vars in Vercel dashboard
+
+BACKEND — Railway:
+  - Connect GitHub repo → auto-deploy on push to main
+  - Root directory: server/
+  - Start command: npm start
+  - Add env vars in Railway dashboard
+  - Public URL assigned automatically
+
+SUPABASE:
+  - Create project at supabase.com
+  - Run schema SQL in SQL editor
+  - Enable Google OAuth in Auth → Providers
+  - Set Site URL and Redirect URLs in Auth → URL Configuration
+
+
+----------------------------------------------------------------
+13. DAY-BY-DAY BUILD ORDER
+----------------------------------------------------------------
+
+Legend:  [X] done    [~] done differently / partial    [ ] not started
+
+DAY 1 — Setup
+  [X] Create GitHub repo: meetnotes-ai          (local git repo; not pushed)
+  [~] Init client/ with Vite + React + TypeScript + Tailwind
+                                                (Vite+React+TS yes; Tailwind
+                                                 deps present but UI uses plain
+                                                 App.css, not Tailwind)
+  [X] Init server/ with Express + TypeScript
+  [~] Create Supabase project, run schema SQL, enable Google OAuth
+                                                (project + summaries table done;
+                                                 auth is email/password, NOT
+                                                 Google OAuth)
+  [X] Wire up .env files, confirm Supabase connection
+
+DAY 2 — Backend Core
+  [X] Build claudeService.ts with prompt + API call
+                                                (uses claude-haiku-4-5 with
+                                                 structured outputs, not sonnet)
+  [ ] Build fileParser.ts (.txt and .pdf extraction)
+                                                (.txt is read in the browser;
+                                                 no server-side / PDF parsing)
+  [X] Build POST /api/summarize route (text input only first)
+  [X] Test with Postman/curl — confirm JSON output
+
+DAY 3 — Frontend Input
+  [X] Build InputPanel (text paste tab)         (inline in App.tsx, not a
+                                                 separate component)
+  [~] Add file upload tab with validation       (.txt upload only, minimal
+                                                 validation; no PDF)
+  [~] Connect to backend via apiClient.ts       (uses fetch, not an Axios
+                                                 apiClient)
+  [X] Display raw JSON output to confirm wiring works
+
+DAY 4 — Frontend Output
+  [X] Build OutputPanel with 4 sections         (inline in App.tsx)
+  [~] Build ActionItemRow, SummaryCard components
+                                                (rendered inline; not extracted
+                                                 into components yet)
+  [~] Wire useSummarize hook (React Query mutation)
+                                                (plain fetch + useState, no
+                                                 React Query)
+  [X] Loading spinner + error states            (loading text + error banner;
+                                                 no spinner component)
+
+DAY 5 — Auth + History
+  [~] Build Login page with Supabase Google OAuth
+                                                (Login.tsx done, email/password
+                                                 instead of Google OAuth)
+  [X] Build authMiddleware.ts on backend        (verifies Supabase JWT via REST)
+  [~] Build useAuth hook on frontend            (session handled in App via
+                                                 onAuthStateChange, no hook)
+  [~] Add ProtectedRoute wrapper                (app is gated on session, but
+                                                 without react-router)
+  [~] Build History page + SummaryDetail page   (history list in sidebar +
+                                                 click-to-load; no detail page)
+  [X] Wire GET /api/summaries
+
+DAY 6 — Polish
+  [X] Export: copy to clipboard + download .txt
+  [~] Mobile responsive layout                  (one 960px breakpoint; not fully
+                                                 tuned)
+  [X] Rate limiting on backend                  (express-rate-limit in index.ts)
+  [~] Empty states, loading skeletons           (empty states yes; no skeletons)
+  [~] README with screenshots                   (README yes; no screenshots)
+
+DAY 7 — Deploy
+  [ ] Push to GitHub
+  [ ] Deploy backend to Railway, set env vars
+  [ ] Deploy frontend to Vercel, set env vars
+  [ ] Test full flow end-to-end in production
+  [ ] Confirm OAuth callback URLs are set in Supabase
+
+----------------------------------------------------------------
+15. KEY DEVIATIONS FROM THIS DOC (intentional)
+----------------------------------------------------------------
+
+  - Model: claude-haiku-4-5 (cheaper) instead of claude-sonnet-4-6.
+  - JSON: uses the API's structured-outputs feature to force the exact
+    schema, instead of "respond in JSON only" + manual parsing.
+  - Auth: email/password (fastest to working login); Google OAuth pending.
+  - Backend never uses @supabase/supabase-js (its realtime client needs a
+    native WebSocket / Node 22+). All Supabase calls are plain REST via fetch,
+    so it runs on Node 21. Server uses the service_role key and scopes every
+    query by the JWT-verified user_id (RLS is enabled as defense-in-depth).
+  - Frontend data layer is fetch + useState, not Axios + React Query.
+  - No React Router yet: one page that conditionally renders Login vs the app.
+  - Only the summaries table exists (no separate profiles table).
+  - /api/summaries returns { data } (newest 100); no /:id, DELETE, or paging.
+  - There is a local heuristic summarizer fallback used when ANTHROPIC_API_KEY
+    is absent, so the app runs without a key during setup.
+
+
+----------------------------------------------------------------
+14. RESUME BULLET (FINAL)
+----------------------------------------------------------------
+
+Built MeetNotes AI — a full-stack SaaS application using React,
+TypeScript, Node.js, Express, and the Claude API — that processes
+unstructured meeting transcripts into structured summaries, action
+items, and decisions, with Supabase Google OAuth authentication,
+PostgreSQL persistence, file upload support, and full deployment
+on Vercel and Railway.
+
+
+================================================================
+END OF DOCUMENT
+================================================================
